@@ -1,31 +1,43 @@
-import { YouTubeAPI } from './youtube.js';
+import { callOpenAI } from './openai.js';
+import { InvalidInput, requiredText } from './validation.js';
+import { YouTubeAPI, type YouTubeVideo, resultCount } from './youtube.js';
 
 export interface Env {
   YOUTUBE_API_KEY: string;
   OPENAI_API_KEY: string;
-  CACHE: KVNamespace;
+  CACHE?: KVNamespace;
 }
 
-async function callOpenAI(apiKey: string, prompt: string, model: string, maxTokens: number): Promise<string> {
-  const response = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model,
-      messages: [{ role: 'user', content: prompt }],
-      max_tokens: maxTokens,
-    }),
-  });
-
-  if (!response.ok) {
-    throw new Error(`OpenAI API error: ${response.statusText}`);
+async function bodyOf(request: Request) {
+  const data = await request.json<Record<string, any>>().catch(() => null);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new InvalidInput('Expected a JSON object');
   }
+  return data;
+}
 
-  const data = await response.json() as any;
-  return data.choices[0].message.content;
+async function search(env: Env, rawQuery: string, count = 20) {
+  const query = requiredText(rawQuery, 'query');
+  resultCount(count);
+  const api = new YouTubeAPI(env.YOUTUBE_API_KEY);
+  if (!env.CACHE) return api.searchVideos(query, count);
+
+  // Bound key size for multi-byte queries and keep search text out of KV keys.
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(query));
+  const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  const key = `youtube:v2:${hash}:${count}`;
+  const cached = await env.CACHE.get<YouTubeVideo[]>(key, 'json').catch(() => null);
+  if (Array.isArray(cached)) return cached;
+  const videos = await api.searchVideos(query, count);
+  await env.CACHE.put(key, JSON.stringify(videos), { expirationTtl: 3600 }).catch(() => {});
+  return videos;
+}
+
+function noVideos(headers: Record<string, string>) {
+  return new Response(JSON.stringify({
+    content: [{ type: 'text', text: 'No matching videos found.' }],
+    metadata: { videosAnalyzed: 0 },
+  }), { headers });
 }
 
 export default {
@@ -49,79 +61,26 @@ export default {
 
     try {
       if (url.pathname === '/youtube/search' && request.method === 'GET') {
-        const query = url.searchParams.get('query');
-        const maxResults = parseInt(url.searchParams.get('maxResults') || '20');
-
-        console.log(`[YouTube Search] Query: "${query}", MaxResults: ${maxResults}`);
-
-        if (!query) {
-          console.error('[YouTube Search] Missing query parameter');
-          return new Response(JSON.stringify({ error: 'Query parameter is required' }), {
-            status: 400,
-            headers,
-          });
-        }
-
-        // Check cache first
-        const cacheKey = `youtube:${query}:${maxResults}`;
-        const cached = await env.CACHE.get(cacheKey, 'json');
-        if (cached) {
-          console.log(`[YouTube Search] Cache hit for query: "${query}"`);
-          return new Response(JSON.stringify(cached), { headers });
-        }
-
-        console.log(`[YouTube Search] Cache miss, fetching from YouTube API...`);
-        const youtubeAPI = new YouTubeAPI(env.YOUTUBE_API_KEY);
-        const videos = await youtubeAPI.searchVideos(query, maxResults);
-
-        console.log(`[YouTube Search] Found ${videos.length} videos for query: "${query}"`);
-
-        // Cache for 1 hour
-        await env.CACHE.put(cacheKey, JSON.stringify(videos), { expirationTtl: 3600 });
-
+        const rawCount = url.searchParams.get('maxResults');
+        const count = rawCount === null ? 20 : /^\d+$/.test(rawCount) ? Number(rawCount) : NaN;
+        const videos = await search(env, url.searchParams.get('query') ?? '', count);
         return new Response(JSON.stringify(videos), { headers });
       }
 
       if (url.pathname === '/openai/completion' && request.method === 'POST') {
-        const body = await request.json() as any;
+        const body = await bodyOf(request);
         const { prompt, model = 'gpt-4o-mini', maxTokens = 1000 } = body;
 
-        if (!prompt) {
-          return new Response(JSON.stringify({ error: 'Prompt is required' }), {
-            status: 400,
-            headers,
-          });
-        }
-
-        const response = await fetch('https://api.openai.com/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${env.OPENAI_API_KEY}`,
-          },
-          body: JSON.stringify({
-            model,
-            messages: [{ role: 'user', content: prompt }],
-            max_tokens: maxTokens,
-          }),
-        });
-
-        if (!response.ok) {
-          throw new Error(`OpenAI API error: ${response.statusText}`);
-        }
-
-        const data = await response.json() as any;
-        const completion = data.choices[0].message.content;
-
+        const completion = await callOpenAI(env.OPENAI_API_KEY, prompt, model, maxTokens);
         return new Response(JSON.stringify({ completion }), { headers });
       }
 
       // Text enhancement endpoints
       if (url.pathname === '/text/rewrite' && request.method === 'POST') {
-        const body = await request.json() as any;
+        const body = await bodyOf(request);
         const { text, style = 'professional' } = body;
 
-        if (!text) {
+        if (typeof text !== 'string' || !text.trim()) {
           return new Response(JSON.stringify({ error: 'Text is required' }), {
             status: 400,
             headers,
@@ -134,10 +93,10 @@ export default {
       }
 
       if (url.pathname === '/text/summarize' && request.method === 'POST') {
-        const body = await request.json() as any;
+        const body = await bodyOf(request);
         const { text, length = 'medium' } = body;
 
-        if (!text) {
+        if (typeof text !== 'string' || !text.trim()) {
           return new Response(JSON.stringify({ error: 'Text is required' }), {
             status: 400,
             headers,
@@ -151,10 +110,10 @@ export default {
       }
 
       if (url.pathname === '/text/expand' && request.method === 'POST') {
-        const body = await request.json() as any;
+        const body = await bodyOf(request);
         const { text, targetLength = 'double' } = body;
 
-        if (!text) {
+        if (typeof text !== 'string' || !text.trim()) {
           return new Response(JSON.stringify({ error: 'Text is required' }), {
             status: 400,
             headers,
@@ -167,10 +126,10 @@ export default {
       }
 
       if (url.pathname === '/text/fix-grammar' && request.method === 'POST') {
-        const body = await request.json() as any;
+        const body = await bodyOf(request);
         const { text } = body;
 
-        if (!text) {
+        if (typeof text !== 'string' || !text.trim()) {
           return new Response(JSON.stringify({ error: 'Text is required' }), {
             status: 400,
             headers,
@@ -183,10 +142,10 @@ export default {
       }
 
       if (url.pathname === '/text/translate' && request.method === 'POST') {
-        const body = await request.json() as any;
+        const body = await bodyOf(request);
         const { text, targetLanguage = 'Spanish' } = body;
 
-        if (!text) {
+        if (typeof text !== 'string' || !text.trim()) {
           return new Response(JSON.stringify({ error: 'Text is required' }), {
             status: 400,
             headers,
@@ -199,10 +158,10 @@ export default {
       }
 
       if (url.pathname === '/text/simplify' && request.method === 'POST') {
-        const body = await request.json() as any;
+        const body = await bodyOf(request);
         const { text, readingLevel = 'general' } = body;
 
-        if (!text) {
+        if (typeof text !== 'string' || !text.trim()) {
           return new Response(JSON.stringify({ error: 'Text is required' }), {
             status: 400,
             headers,
@@ -216,19 +175,19 @@ export default {
       }
 
       if (url.pathname === '/mcp' && request.method === 'POST') {
-        const body = await request.json() as any;
+        const body = await bodyOf(request);
         
         if (body.method === 'tools/list') {
           return new Response(JSON.stringify({
             tools: [
               {
                 name: 'search_youtube_videos',
-                description: 'Search YouTube videos and retrieve their captions/transcripts',
+                description: 'Search YouTube videos and retrieve metadata',
                 inputSchema: {
                   type: 'object',
                   properties: {
                     query: { type: 'string', description: 'Search query for YouTube videos' },
-                    maxResults: { type: 'number', description: 'Maximum number of results', default: 20 },
+                    maxResults: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum number of results', default: 20 },
                   },
                   required: ['query'],
                 },
@@ -373,7 +332,7 @@ export default {
                 inputSchema: {
                   type: 'object',
                   properties: {
-                    videoIds: { type: 'array', items: { type: 'string' }, description: 'Video IDs to compare' },
+                    videoIds: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'string', pattern: '^[a-zA-Z0-9_-]{11}$' }, description: 'Video IDs to compare' },
                   },
                   required: ['videoIds'],
                 },
@@ -383,62 +342,26 @@ export default {
         }
 
         if (body.method === 'tools/call') {
-          const { name, arguments: args } = body.params;
+          const { name, arguments: args } = body.params ?? {};
+          if (typeof name !== 'string' || !args || typeof args !== 'object' || Array.isArray(args)) {
+            throw new InvalidInput('Expected a tool name and arguments');
+          }
+          if (['rewrite_text', 'summarize_text', 'expand_text', 'fix_grammar',
+               'translate_text', 'simplify_text'].includes(name)) {
+            requiredText(args.text, 'text');
+          }
 
           if (name === 'search_youtube_videos') {
-            console.log(`[MCP] search_youtube_videos called with query: "${args.query}", maxResults: ${args.maxResults}`);
-            
-            const maxResults = args.maxResults || 20;
-            
-            // Check cache first
-            const cacheKey = `youtube:${args.query}:${maxResults}`;
-            const cached = await env.CACHE.get(cacheKey, 'json');
-            if (cached) {
-              console.log(`[MCP] Cache hit for search_youtube_videos`);
-              return new Response(JSON.stringify({
-                content: [{ type: 'text', text: JSON.stringify(cached, null, 2) }],
-              }), { headers });
-            }
-            
-            console.log(`[MCP] Cache miss, calling YouTube API...`);
-            try {
-              const youtubeAPI = new YouTubeAPI(env.YOUTUBE_API_KEY);
-              const videos = await youtubeAPI.searchVideos(args.query, maxResults);
-              
-              console.log(`[MCP] YouTube API returned ${videos.length} videos`);
-              
-              // Cache for 1 hour
-              await env.CACHE.put(cacheKey, JSON.stringify(videos), { expirationTtl: 3600 });
-              
-              return new Response(JSON.stringify({
-                content: [{ type: 'text', text: JSON.stringify(videos, null, 2) }],
-              }), { headers });
-            } catch (error: any) {
-              console.error(`[MCP] Error in search_youtube_videos:`, error);
-              return new Response(JSON.stringify({
-                error: error.message,
-                content: [{ type: 'text', text: `Error: ${error.message}` }],
-              }), { headers, status: 500 });
-            }
+            const videos = await search(env, args.query, args.maxResults);
+            return new Response(JSON.stringify({
+              content: [{ type: 'text', text: JSON.stringify(videos, null, 2) }],
+            }), { headers });
           }
 
           if (name === 'openai_completion') {
-            const response = await fetch('https://api.openai.com/v1/chat/completions', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${env.OPENAI_API_KEY}`,
-              },
-              body: JSON.stringify({
-                model: args.model || 'gpt-4o-mini',
-                messages: [{ role: 'user', content: args.prompt }],
-                max_tokens: args.maxTokens || 1000,
-              }),
-            });
-
-            const data = await response.json() as any;
+            const completion = await callOpenAI(env.OPENAI_API_KEY, args.prompt, args.model, args.maxTokens);
             return new Response(JSON.stringify({
-              content: [{ type: 'text', text: data.choices[0].message.content }],
+              content: [{ type: 'text', text: completion }],
             }), { headers });
           }
 
@@ -495,8 +418,8 @@ export default {
           }
 
           if (name === 'analyze_video_landscape') {
-            const youtubeAPI = new YouTubeAPI(env.YOUTUBE_API_KEY);
-            const videos = await youtubeAPI.searchVideos(args.query, args.maxVideos || 10);
+            const videos = await search(env, args.query, args.maxVideos ?? 10);
+            if (!videos.length) return noVideos(headers);
             
             // Create analysis prompt with video data
             const videoSummary = videos.map(v => ({
@@ -542,7 +465,7 @@ Format your response with clear sections and include specific details about how 
 
           if (name === 'analyze_video_comments') {
             const youtubeAPI = new YouTubeAPI(env.YOUTUBE_API_KEY);
-            const comments = await youtubeAPI.fetchVideoComments(args.videoId, args.maxComments || 100);
+            const comments = await youtubeAPI.fetchVideoComments(args.videoId, args.maxComments ?? 100);
             
             if (comments.length === 0) {
               return new Response(JSON.stringify({
@@ -588,7 +511,12 @@ Format your response with clear sections and actionable insights.`;
           }
 
           if (name === 'generate_video_script') {
-            const durationMap = {
+            requiredText(args.topic, 'topic');
+            const duration = args.duration ?? 'medium';
+            if (duration !== 'short' && duration !== 'medium' && duration !== 'long') {
+              throw new InvalidInput('Invalid duration');
+            }
+            const durationMap: Record<string, string> = {
               'short': '60-90 seconds (YouTube Shorts)',
               'medium': '5-10 minutes',
               'long': '15-20 minutes'
@@ -597,7 +525,7 @@ Format your response with clear sections and actionable insights.`;
             const prompt = `Generate a complete YouTube video script for the following:
 
 Topic: ${args.topic}
-Duration: ${durationMap[args.duration || 'medium']}
+Duration: ${durationMap[duration]}
 Style: ${args.style || 'educational'}
 Target Audience: ${args.targetAudience || 'General audience'}
 
@@ -624,15 +552,15 @@ Format the script with clear sections and speaking notes.`;
               content: [
                 {
                   type: 'text',
-                  text: `# YouTube Video Script: ${args.topic}\n\n**Duration:** ${durationMap[args.duration || 'medium']}\n**Style:** ${args.style || 'educational'}\n**Target Audience:** ${args.targetAudience || 'General audience'}\n\n${script}`
+                  text: `# YouTube Video Script: ${args.topic}\n\n**Duration:** ${durationMap[duration]}\n**Style:** ${args.style || 'educational'}\n**Target Audience:** ${args.targetAudience || 'General audience'}\n\n${script}`
                 }
               ]
             }), { headers });
           }
 
           if (name === 'extract_youtube_seo') {
-            const youtubeAPI = new YouTubeAPI(env.YOUTUBE_API_KEY);
-            const videos = await youtubeAPI.searchVideos(args.query, args.competitors || 10);
+            const videos = await search(env, args.query, args.competitors ?? 10);
+            if (!videos.length) return noVideos(headers);
             
             const videoData = videos.map(v => ({
               title: v.title,
@@ -675,20 +603,8 @@ Format as actionable SEO recommendations with specific examples.`;
 
           if (name === 'compare_videos') {
             const youtubeAPI = new YouTubeAPI(env.YOUTUBE_API_KEY);
-            const videoData = [];
-            
-            // Fetch data for each video
-            for (const videoId of args.videoIds) {
-              try {
-                const videos = await youtubeAPI.searchVideos(videoId, 1);
-                if (videos.length > 0) {
-                  videoData.push(videos[0]);
-                }
-              } catch (error) {
-                console.error(`Failed to fetch video ${videoId}:`, error);
-              }
-            }
-            
+            const videoData = await youtubeAPI.getVideosById(args.videoIds);
+
             if (videoData.length === 0) {
               return new Response(JSON.stringify({
                 content: [{ type: 'text', text: 'No valid videos found for comparison.' }],
@@ -748,13 +664,13 @@ Provide specific, actionable insights for content creators.`;
         status: 404,
         headers,
       });
-    } catch (error: any) {
-      console.error('Error:', error);
-      return new Response(JSON.stringify({ 
-        error: error.message || 'Unknown error',
-        stack: error.stack 
+    } catch (error) {
+      // Upstream errors can include credentials, user prompts or stack traces.
+      const badRequest = error instanceof InvalidInput;
+      return new Response(JSON.stringify({
+        error: badRequest ? error.message : 'Upstream service unavailable',
       }), {
-        status: 500,
+        status: badRequest ? 400 : 502,
         headers,
       });
     }

@@ -28,7 +28,7 @@ Search YouTube videos with detailed metadata.
 
 **Parameters:**
 - `query` (string, required): Search query
-- `maxResults` (number, optional): Maximum results (default: 20)
+- `maxResults` (number, optional): Integer from 1 to 50. Defaults to 20.
 
 **Returns:** Video ID, title, description, URL, thumbnails, view count, duration, channel info
 
@@ -65,7 +65,7 @@ Extract SEO keywords and tags from successful videos.
 Compare performance metrics of multiple videos.
 
 **Parameters:**
-- `videoIds` (array, required): Array of video IDs to compare
+- `videoIds` (array, required): Supply 1 to 50 exact 11-character video IDs. Duplicates and unavailable videos are skipped. The remaining videos keep their original order.
 
 **Returns:** Performance rankings, success factors, improvement recommendations
 
@@ -270,7 +270,7 @@ const compareResponse = await fetch('https://youtube-mcp-server.anis-ayari-perso
     params: {
       name: 'compare_videos',
       arguments: {
-        videoIds: ['VIDEO_ID_1', 'VIDEO_ID_2', 'VIDEO_ID_3']
+        videoIds: ['VIDEO_ID_01', 'VIDEO_ID_02', 'VIDEO_ID_03']
       }
     }
   })
@@ -324,9 +324,21 @@ const compareResponse = await fetch('https://youtube-mcp-server.anis-ayari-perso
 
 ### Local Development
 ```bash
-npm install
+npm ci
+npm run build
+npm test
 npm run dev
 ```
+
+`npm run build` type-checks the Worker, stdio server and optional Firestore
+example. The Vitest suite mocks every external request and uses synthetic data.
+It needs no API keys. The Firestore example exports handlers only. Enabling
+persistence requires authentication and per-document access checks.
+
+Search and analysis endpoints share an optional one-hour KV cache. Unavailable
+KV or missing video statistics do not discard results. Invalid arguments
+produce HTTP 400. Provider failures produce HTTP 502 without response bodies
+or stack traces from the provider.
 
 ### Deploy to Cloudflare
 ```bash
@@ -342,7 +354,7 @@ npm run deploy
 
 - API keys stored as Cloudflare Worker secrets
 - CORS enabled for browser access
-- Rate limiting handled by Cloudflare
+- Configure authentication and rate limits on Cloudflare before exposing paid endpoints to the public.
 
 ## 📊 Use Cases
 

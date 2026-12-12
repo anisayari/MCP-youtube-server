@@ -1,3 +1,5 @@
+import { callOpenAI } from './openai.js';
+import { requiredText } from './validation.js';
 import { YouTubeAPI } from './youtube.js';
 
 export interface Env {
@@ -22,14 +24,14 @@ interface ScriptData {
   youtubeSources: YouTubeSource[];
   
   // SEO et insights
-  seoData: SEOData;
+  seoData: { analysis: string };
   
   // Script final
   storylineStructure: Record<string, string>;
   script: ScriptSection[];
   
   // Métriques
-  performance: PerformanceMetrics;
+  performance?: Record<string, number>;
 }
 
 interface AgentThinkingStep {
@@ -80,11 +82,11 @@ class FirestoreClient {
       throw new Error(`Firestore error: ${response.statusText}`);
     }
     
-    const result = await response.json();
+    const result = await response.json<{ name?: string }>();
     // Extraire l'ID du document
-    const scriptId = result.name.split('/').pop();
+    const scriptId = result.name?.split('/').pop();
+    if (!scriptId) throw new Error('Missing document ID');
     
-    console.log(`Script saved to Firestore with ID: ${scriptId}`);
     return scriptId;
   }
   
@@ -97,7 +99,7 @@ class FirestoreClient {
       throw new Error('Script not found');
     }
     
-    const doc = await response.json();
+    const doc = await response.json<{ fields: Record<string, unknown> }>();
     return this.convertFromFirestoreFormat(doc.fields);
   }
   
@@ -106,7 +108,9 @@ class FirestoreClient {
     const convert = (value: any): any => {
       if (value === null) return { nullValue: null };
       if (typeof value === 'string') return { stringValue: value };
-      if (typeof value === 'number') return { integerValue: value };
+      if (typeof value === 'number') {
+        return Number.isSafeInteger(value) ? { integerValue: String(value) } : { doubleValue: value };
+      }
       if (typeof value === 'boolean') return { booleanValue: value };
       if (Array.isArray(value)) {
         return { arrayValue: { values: value.map(convert) } };
@@ -134,7 +138,8 @@ class FirestoreClient {
     // Convertir le format Firestore en données JS
     const convert = (field: any): any => {
       if ('stringValue' in field) return field.stringValue;
-      if ('integerValue' in field) return parseInt(field.integerValue);
+      if ('integerValue' in field) return Number(field.integerValue);
+      if ('doubleValue' in field) return field.doubleValue;
       if ('booleanValue' in field) return field.booleanValue;
       if ('nullValue' in field) return null;
       if ('arrayValue' in field) {
@@ -158,8 +163,9 @@ class FirestoreClient {
 
 // Ajouter les nouveaux endpoints dans index.ts
 export async function handleScriptGeneration(request: Request, env: Env): Promise<Response> {
-  const body = await request.json() as any;
-  const { prompt, sessionId } = body;
+  const body = await request.json<{ prompt?: string; sessionId?: string }>();
+  const prompt = requiredText(body.prompt, 'prompt');
+  const sessionId = requiredText(body.sessionId, 'sessionId');
   
   const youtubeAPI = new YouTubeAPI(env.YOUTUBE_API_KEY);
   const firestore = new FirestoreClient(env.FIRESTORE_PROJECT_ID, env.FIRESTORE_API_KEY);
@@ -168,7 +174,6 @@ export async function handleScriptGeneration(request: Request, env: Env): Promis
   const agentThinking: AgentThinkingStep[] = [];
   
   // Étape 1: Recherche YouTube
-  console.log('🔍 Recherche de vidéos sur YouTube...');
   const searchResults = await youtubeAPI.searchVideos(prompt, 10);
   agentThinking.push({
     step: 1,
@@ -180,14 +185,13 @@ export async function handleScriptGeneration(request: Request, env: Env): Promis
       videosFound: searchResults.length,
       topVideo: searchResults[0] ? {
         title: searchResults[0].title,
-        views: searchResults[0].viewCount,
+        views: searchResults[0].viewCount ?? null,
         channel: searchResults[0].channelTitle
       } : null
     }
   });
   
   // Étape 2: Extraction SEO
-  console.log('📊 Extraction des insights SEO...');
   const seoPrompt = `Extract SEO keywords and tags from these videos: ${JSON.stringify(searchResults.slice(0, 5))}`;
   const seoResponse = await callOpenAI(env.OPENAI_API_KEY, seoPrompt, 'gpt-4o-mini', 500);
   
@@ -197,14 +201,10 @@ export async function handleScriptGeneration(request: Request, env: Env): Promis
     phase: 'Analyse SEO',
     action: 'extract_youtube_seo',
     reasoning: 'J\'extrais les mots-clés et tags performants des vidéos populaires...',
-    results: {
-      keywords: ['humanoid', 'robots', 'AI', 'technology'], // Extrait de seoResponse
-      tags: ['#humanoidrobots', '#AI', '#futuretech']
-    }
+    results: { analysis: seoResponse }
   });
-  
+
   // Étape 3: Génération du script
-  console.log('✍️ Génération du script optimisé...');
   const scriptPrompt = `Generate a YouTube video script about "${prompt}" based on these insights: ${JSON.stringify(agentThinking)}`;
   const scriptResponse = await callOpenAI(env.OPENAI_API_KEY, scriptPrompt, 'gpt-4o-mini', 2000);
   
@@ -227,40 +227,11 @@ export async function handleScriptGeneration(request: Request, env: Env): Promis
       keyInsights: [] // À extraire avec analyse plus poussée
     })),
     
-    seoData: {
-      keywords: ['humanoid', 'robots', 'AI', 'technology'],
-      tags: ['#humanoidrobots', '#AI', '#futuretech'],
-      titleFormulas: ['What are X', 'The Future of Y'],
-      optimalLength: '10-15 minutes'
-    },
-    
-    storylineStructure: {
-      'Introduction': 'Hook the audience with a compelling question',
-      'Part 1': 'Define the concept clearly',
-      'Part 2': 'Historical context and evolution',
-      'Part 3': 'Current applications and impact',
-      'Part 4': 'Future possibilities',
-      'Conclusion': 'Call to action and summary'
-    },
-    
-    script: [
-      {
-        time: '0-15',
-        section: 'Hook',
-        content: 'What if I told you that humanoid robots...',
-        visualSuggestions: ['Montage of famous humanoid robots'],
-        engagementHook: 'Provocative question to grab attention'
-      }
-      // ... autres sections
-    ],
-    
-    performance: {
-      predictedViews: 50000,
-      engagementRate: 8.5,
-      qualityScore: 9.2
-    }
+    seoData: { analysis: seoResponse },
+    storylineStructure: {},
+    script: [{ time: '', section: 'Script', content: scriptResponse }]
   };
-  
+
   // Sauvegarder dans Firestore
   const scriptId = await firestore.saveScript(scriptData);
   
@@ -294,7 +265,7 @@ export async function handleGetScript(request: Request, env: Env): Promise<Respo
     return new Response(JSON.stringify(scriptData), {
       headers: { 
         'Content-Type': 'application/json',
-        'Cache-Control': 'public, max-age=3600' // Cache 1 heure
+        'Cache-Control': 'private, no-store'
       }
     });
   } catch (error) {
@@ -303,13 +274,4 @@ export async function handleGetScript(request: Request, env: Env): Promise<Respo
       headers: { 'Content-Type': 'application/json' }
     });
   }
-}
-
-// Ajouter dans index.ts
-if (url.pathname === '/api/scripts/generate' && request.method === 'POST') {
-  return handleScriptGeneration(request, env);
-}
-
-if (url.pathname.startsWith('/api/scripts/') && request.method === 'GET') {
-  return handleGetScript(request, env);
 }

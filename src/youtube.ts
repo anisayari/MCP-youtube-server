@@ -1,3 +1,5 @@
+import { InvalidInput, requiredText } from './validation.js';
+
 export interface YouTubeVideo {
   videoId: string;
   title: string;
@@ -28,171 +30,147 @@ export interface YouTubeComment {
   replyCount?: number;
 }
 
+type Snippet = {
+  title: string;
+  description?: string;
+  thumbnails?: Record<string, { url: string }>;
+  publishedAt: string;
+  channelTitle: string;
+};
+
+type VideoResource = {
+  id: string;
+  snippet?: Snippet;
+  statistics?: { viewCount?: string };
+  contentDetails?: { duration?: string };
+};
+
+type CommentThread = {
+  snippet: {
+    totalReplyCount?: number;
+    topLevelComment: {
+      snippet: {
+        textDisplay: string;
+        authorDisplayName: string;
+        publishedAt: string;
+        likeCount?: number;
+      };
+    };
+  };
+};
+
+export function resultCount(count: number, limit = 50): number {
+  if (!Number.isInteger(count) || count < 1 || count > limit) {
+    throw new InvalidInput(`Result count must be an integer between 1 and ${limit}`);
+  }
+  return count;
+}
+
+function validId(id: string): boolean {
+  return typeof id === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(id);
+}
+
 export class YouTubeAPI {
-  constructor(private apiKey: string) {
-    if (!apiKey) {
-      console.error('[YouTubeAPI] WARNING: No API key provided!');
-    } else {
-      console.log(`[YouTubeAPI] Initialized with API key: ${apiKey.substring(0, 10)}...`);
-    }
-  }
+  constructor(private apiKey: string) {}
 
-  async searchVideos(query: string, maxResults: number = 20): Promise<YouTubeVideo[]> {
-    console.log(`[YouTubeAPI] Searching for: "${query}" with maxResults: ${maxResults}`);
-    
-    const searchUrl = new URL('https://www.googleapis.com/youtube/v3/search');
-    searchUrl.searchParams.append('part', 'snippet');
-    searchUrl.searchParams.append('q', query);
-    searchUrl.searchParams.append('type', 'video');
-    searchUrl.searchParams.append('order', 'viewCount');
-    searchUrl.searchParams.append('maxResults', maxResults.toString());
-    searchUrl.searchParams.append('key', this.apiKey);
-
-    console.log(`[YouTubeAPI] Request URL: ${searchUrl.toString().replace(this.apiKey, 'API_KEY_HIDDEN')}`);
-
-    const searchResponse = await fetch(searchUrl.toString());
-    console.log(`[YouTubeAPI] Response status: ${searchResponse.status}`);
-    
-    if (!searchResponse.ok) {
-      const errorBody = await searchResponse.text();
-      console.error(`[YouTubeAPI] Error response: ${errorBody}`);
-      throw new Error(`YouTube search failed: ${searchResponse.statusText} - ${errorBody}`);
-    }
-
-    const searchData = await searchResponse.json();
-    console.log(`[YouTubeAPI] Found ${searchData.items?.length || 0} items`);
-    
-    const videos: YouTubeVideo[] = [];
-
-    // Get video IDs for statistics
-    const videoIds = searchData.items.map((item: any) => item.id.videoId).join(',');
-    console.log(`[YouTubeAPI] Video IDs for stats: ${videoIds}`);
-    
-    // Fetch video statistics
-    let videoStats: any = {};
-    if (videoIds) {
-      const statsUrl = new URL('https://www.googleapis.com/youtube/v3/videos');
-      statsUrl.searchParams.append('part', 'statistics,contentDetails');
-      statsUrl.searchParams.append('id', videoIds);
-      statsUrl.searchParams.append('key', this.apiKey);
-      
-      console.log(`[YouTubeAPI] Fetching stats...`);
-      
-      try {
-        const statsResponse = await fetch(statsUrl.toString());
-        console.log(`[YouTubeAPI] Stats response status: ${statsResponse.status}`);
-        
-        if (statsResponse.ok) {
-          const statsData = await statsResponse.json();
-          console.log(`[YouTubeAPI] Got stats for ${statsData.items?.length || 0} videos`);
-          
-          statsData.items.forEach((item: any) => {
-            videoStats[item.id] = {
-              viewCount: item.statistics?.viewCount || '0',
-              duration: this.parseDuration(item.contentDetails?.duration || '')
-            };
-          });
-        }
-      } catch (error) {
-        console.error('[YouTubeAPI] Failed to fetch video statistics:', error);
-      }
-    }
-
-    for (const item of searchData.items) {
-      const videoId = item.id.videoId;
-      const snippet = item.snippet;
-      const stats = videoStats[videoId] || {};
-      
-      videos.push({
-        videoId,
-        title: snippet.title,
-        description: snippet.description,
-        url: `https://www.youtube.com/watch?v=${videoId}`,
-        thumbnail: {
-          default: snippet.thumbnails.default.url,
-          medium: snippet.thumbnails.medium.url,
-          high: snippet.thumbnails.high.url
-        },
-        publishedAt: snippet.publishedAt,
-        channelTitle: snippet.channelTitle,
-        viewCount: stats.viewCount,
-        duration: stats.duration,
-        captions: []
-      });
-    }
-
-    return videos;
-  }
-
-  private async fetchCaptions(videoId: string): Promise<Caption[]> {
-    const transcriptUrl = `https://youtube-transcriber-api.vercel.app/api/transcript?video_id=${videoId}`;
-    
-    const response = await fetch(transcriptUrl);
+  private async list<T>(resource: string, params: Record<string, string>): Promise<T[]> {
+    if (!this.apiKey) throw new Error('Missing configuration');
+    const url = new URL('https://www.googleapis.com/youtube/v3/' + resource);
+    url.search = new URLSearchParams({ ...params, key: this.apiKey }).toString();
+    const response = await fetch(url.toString());
     if (!response.ok) {
-      throw new Error(`Failed to fetch captions: ${response.statusText}`);
+      // Disabled comments are expected. Quota errors and unavailable APIs
+      // must not be reported as a successful search with no results.
+      if (resource === 'commentThreads' && response.status === 403) {
+        const error = await response.json<{ error?: { errors?: { reason?: string }[] } }>();
+        if (error.error?.errors?.some(item => item.reason === 'commentsDisabled')) return [];
+      }
+      throw new Error('YouTube request failed');
     }
+    const data = await response.json<{ items?: T[] }>();
+    return data.items ?? [];
+  }
 
-    const data = await response.json();
-    
-    if (!data.transcripts || !Array.isArray(data.transcripts)) {
-      return [];
+  private video(id: string, snippet: Snippet, stats?: VideoResource): YouTubeVideo {
+    const images = snippet.thumbnails;
+    const fallback = images?.default?.url ?? images?.medium?.url ?? images?.high?.url ?? '';
+    return {
+      videoId: id,
+      title: snippet.title,
+      description: snippet.description ?? '',
+      url: `https://www.youtube.com/watch?v=${id}`,
+      thumbnail: {
+        default: images?.default?.url ?? fallback,
+        medium: images?.medium?.url ?? fallback,
+        high: images?.high?.url ?? fallback,
+      },
+      publishedAt: snippet.publishedAt,
+      channelTitle: snippet.channelTitle,
+      viewCount: stats?.statistics?.viewCount,
+      duration: this.parseDuration(stats?.contentDetails?.duration ?? ''),
+      captions: [],
+    };
+  }
+
+  async searchVideos(query: string, maxResults = 20): Promise<YouTubeVideo[]> {
+    const items = await this.list<{ id: { videoId: string }, snippet: Snippet }>('search', {
+      part: 'snippet',
+      q: requiredText(query, 'query'),
+      type: 'video',
+      order: 'viewCount',
+      maxResults: String(resultCount(maxResults)),
+    });
+    if (!items.length) return [];
+
+    // Keep search results available even if optional statistics are down.
+    const extra = await this.list<VideoResource>('videos', {
+      part: 'statistics,contentDetails',
+      id: items.map(item => item.id.videoId).join(','),
+    }).catch(() => []);
+    const stats = new Map(extra.map(item => [item.id, item]));
+    return items.map(({ id, snippet }) => this.video(id.videoId, snippet, stats.get(id.videoId)));
+  }
+
+  async getVideosById(videoIds: string[]): Promise<YouTubeVideo[]> {
+    if (!Array.isArray(videoIds) || !videoIds.length || videoIds.length > 50 || !videoIds.every(validId)) {
+      throw new InvalidInput('Provide 1 to 50 YouTube video IDs');
     }
-
-    return data.transcripts.map((transcript: any) => ({
-      language: transcript.language || 'unknown',
-      text: Array.isArray(transcript.segments) 
-        ? transcript.segments.map((seg: any) => seg.text).join(' ')
-        : transcript.text || ''
-    }));
+    const ids = [...new Set(videoIds)];
+    const items = await this.list<VideoResource>('videos', {
+      part: 'snippet,statistics,contentDetails',
+      id: ids.join(','),
+    });
+    const details = new Map(items.map(item => [item.id, item]));
+    return ids.flatMap(id => {
+      const row = details.get(id);
+      return row?.snippet ? [this.video(id, row.snippet, row)] : [];
+    });
   }
 
   private parseDuration(duration: string): string {
-    // Parse ISO 8601 duration (e.g., PT4M13S)
-    const match = duration.match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/);
+    const match = duration.match(/^P(?:(\d+)D)?T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/);
     if (!match) return '';
-    
-    const hours = parseInt(match[1] || '0');
-    const minutes = parseInt(match[2] || '0');
-    const seconds = parseInt(match[3] || '0');
-    
-    if (hours > 0) {
-      return `${hours}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
-    }
-    return `${minutes}:${seconds.toString().padStart(2, '0')}`;
+    const hours = Number(match[1] || 0) * 24 + Number(match[2] || 0);
+    const minutes = Number(match[3] || 0);
+    const seconds = (match[4] || '0').padStart(2, '0');
+    return hours ? `${hours}:${String(minutes).padStart(2, '0')}:${seconds}` : `${minutes}:${seconds}`;
   }
 
-  async fetchVideoComments(videoId: string, maxResults: number = 100): Promise<YouTubeComment[]> {
-    const commentsUrl = new URL('https://www.googleapis.com/youtube/v3/commentThreads');
-    commentsUrl.searchParams.append('part', 'snippet');
-    commentsUrl.searchParams.append('videoId', videoId);
-    commentsUrl.searchParams.append('maxResults', maxResults.toString());
-    commentsUrl.searchParams.append('order', 'relevance');
-    commentsUrl.searchParams.append('key', this.apiKey);
-
-    try {
-      const response = await fetch(commentsUrl.toString());
-      if (!response.ok) {
-        throw new Error(`YouTube comments fetch failed: ${response.statusText}`);
-      }
-
-      const data = await response.json();
-      const comments: YouTubeComment[] = [];
-
-      for (const item of data.items) {
-        const snippet = item.snippet.topLevelComment.snippet;
-        comments.push({
-          text: snippet.textDisplay,
-          author: snippet.authorDisplayName,
-          publishedAt: snippet.publishedAt,
-          likeCount: snippet.likeCount || 0,
-          replyCount: item.snippet.totalReplyCount || 0
-        });
-      }
-
-      return comments;
-    } catch (error) {
-      console.error(`Failed to fetch comments for video ${videoId}:`, error);
-      return [];
-    }
+  async fetchVideoComments(videoId: string, maxResults = 100): Promise<YouTubeComment[]> {
+    if (!validId(videoId)) throw new InvalidInput('A YouTube video ID is required');
+    const items = await this.list<CommentThread>('commentThreads', {
+      part: 'snippet', videoId, maxResults: String(resultCount(maxResults, 100)),
+      order: 'relevance', textFormat: 'plainText',
+    });
+    return items.map(({ snippet: thread }) => {
+      const comment = thread.topLevelComment.snippet;
+      return {
+        text: comment.textDisplay,
+        author: comment.authorDisplayName,
+        publishedAt: comment.publishedAt,
+        likeCount: comment.likeCount ?? 0,
+        replyCount: thread.totalReplyCount ?? 0,
+      };
+    });
   }
 }

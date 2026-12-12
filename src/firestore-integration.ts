@@ -48,7 +48,7 @@ interface YouTubeSource {
   title: string;
   url: string;
   thumbnail: string;
-  views: string;
+  views: string | null;
   channel: string;
   keyInsights: string[];
 }
@@ -222,7 +222,7 @@ export async function handleScriptGeneration(request: Request, env: Env): Promis
       title: video.title,
       url: video.url,
       thumbnail: video.thumbnail.medium,
-      views: video.viewCount || '0',
+      views: video.viewCount ?? null,
       channel: video.channelTitle,
       keyInsights: [] // À extraire avec analyse plus poussée
     })),

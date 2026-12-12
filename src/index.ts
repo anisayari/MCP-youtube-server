@@ -1,6 +1,7 @@
 import { callOpenAI } from './openai.js';
 import { InvalidInput, requiredText } from './validation.js';
-import { YouTubeAPI, type YouTubeVideo, resultCount } from './youtube.js';
+import { cachedSearch } from './search-cache.js';
+import { YouTubeAPI, resultCount } from './youtube.js';
 
 export interface Env {
   YOUTUBE_API_KEY: string;
@@ -20,17 +21,11 @@ async function search(env: Env, rawQuery: string, count = 20) {
   const query = requiredText(rawQuery, 'query');
   resultCount(count);
   const api = new YouTubeAPI(env.YOUTUBE_API_KEY);
-  if (!env.CACHE) return api.searchVideos(query, count);
+  return env.CACHE ? cachedSearch(api, env.CACHE, query, count) : api.searchVideos(query, count);
+}
 
-  // Bound key size for multi-byte queries and keep search text out of KV keys.
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(query));
-  const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
-  const key = `youtube:v2:${hash}:${count}`;
-  const cached = await env.CACHE.get<YouTubeVideo[]>(key, 'json').catch(() => null);
-  if (Array.isArray(cached)) return cached;
-  const videos = await api.searchVideos(query, count);
-  await env.CACHE.put(key, JSON.stringify(videos), { expirationTtl: 3600 }).catch(() => {});
-  return videos;
+function viewsLabel(count: string | undefined) {
+  return count === undefined ? 'views unavailable' : count + ' views';
 }
 
 function noVideos(headers: Record<string, string>) {
@@ -425,7 +420,7 @@ export default {
             const videoSummary = videos.map(v => ({
               title: v.title,
               channelTitle: v.channelTitle,
-              viewCount: v.viewCount,
+              viewCount: v.viewCount ?? null,
               publishedAt: v.publishedAt,
               duration: v.duration,
               description: v.description.substring(0, 200) + '...',
@@ -453,7 +448,7 @@ Format your response with clear sections and include specific details about how 
               content: [
                 {
                   type: 'text',
-                  text: `# Video Landscape Analysis for: ${args.query}\n\n## Analyzed ${videos.length} existing videos\n\n${analysis}\n\n## Existing Videos Analyzed:\n${videos.map(v => `- [${v.title}](${v.url}) - ${v.channelTitle} (${v.viewCount} views)`).join('\n')}`
+                  text: `# Video Landscape Analysis for: ${args.query}\n\n## Analyzed ${videos.length} existing videos\n\n${analysis}\n\n## Existing Videos Analyzed:\n${videos.map(v => `- [${v.title}](${v.url}) - ${v.channelTitle} (${viewsLabel(v.viewCount)})`).join('\n')}`
                 }
               ],
               metadata: {
@@ -565,7 +560,7 @@ Format the script with clear sections and speaking notes.`;
             const videoData = videos.map(v => ({
               title: v.title,
               description: v.description.substring(0, 500),
-              viewCount: v.viewCount,
+              viewCount: v.viewCount ?? null,
               channelTitle: v.channelTitle
             }));
             
@@ -586,6 +581,7 @@ Please provide:
 Format as actionable SEO recommendations with specific examples.`;
 
             const seoAnalysis = await callOpenAI(env.OPENAI_API_KEY, prompt, 'gpt-4o-mini', 2000);
+            const counts = videos.flatMap(video => video.viewCount === undefined ? [] : [Number(video.viewCount)]);
             
             return new Response(JSON.stringify({
               content: [
@@ -596,7 +592,8 @@ Format as actionable SEO recommendations with specific examples.`;
               ],
               metadata: {
                 videosAnalyzed: videos.length,
-                avgViewCount: Math.round(videos.reduce((sum, v) => sum + parseInt(v.viewCount || '0'), 0) / videos.length)
+                videosWithViewCounts: counts.length,
+                avgViewCount: counts.length ? Math.round(counts.reduce((sum, value) => sum + value, 0) / counts.length) : null
               }
             }), { headers });
           }
@@ -615,13 +612,13 @@ Format as actionable SEO recommendations with specific examples.`;
               videoId: v.videoId,
               title: v.title,
               channelTitle: v.channelTitle,
-              viewCount: parseInt(v.viewCount || '0'),
+              viewCount: v.viewCount === undefined ? null : Number(v.viewCount),
               publishedAt: v.publishedAt,
               duration: v.duration,
               url: v.url
             }));
             
-            const prompt = `Compare these YouTube videos and provide performance insights:
+            const prompt = `Compare these YouTube videos and provide performance insights. Skip metrics with null values. Never infer missing view counts.
 
 Videos:
 ${JSON.stringify(comparisonData, null, 2)}
@@ -643,7 +640,7 @@ Provide specific, actionable insights for content creators.`;
               content: [
                 {
                   type: 'text',
-                  text: `# Video Performance Comparison\n\n## Comparing ${videoData.length} videos\n\n${comparison}\n\n## Videos Analyzed:\n${videoData.map(v => `- [${v.title}](${v.url}) - ${v.viewCount} views`).join('\n')}`
+                  text: `# Video Performance Comparison\n\n## Comparing ${videoData.length} videos\n\n${comparison}\n\n## Videos Analyzed:\n${videoData.map(v => `- [${v.title}](${v.url}) - ${viewsLabel(v.viewCount)}`).join('\n')}`
                 }
               ],
               metadata: {

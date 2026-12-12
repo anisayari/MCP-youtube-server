@@ -66,18 +66,22 @@ export function resultCount(count: number, limit = 50): number {
   return count;
 }
 
-function validId(id: string): boolean {
+export function validId(id: string): boolean {
   return typeof id === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(id);
+}
+
+export function validViews(value: unknown): value is string {
+  return typeof value === 'string' && /^\d+$/.test(value) && Number.isSafeInteger(Number(value));
 }
 
 export class YouTubeAPI {
   constructor(private apiKey: string) {}
 
-  private async list<T>(resource: string, params: Record<string, string>): Promise<T[]> {
+  private async list<T>(resource: string, params: Record<string, string>, timeout = 15000): Promise<T[]> {
     if (!this.apiKey) throw new Error('Missing configuration');
     const url = new URL('https://www.googleapis.com/youtube/v3/' + resource);
     url.search = new URLSearchParams({ ...params, key: this.apiKey }).toString();
-    const response = await fetch(url.toString());
+    const response = await fetch(url.toString(), { redirect: 'error', signal: AbortSignal.timeout(timeout) });
     if (!response.ok) {
       // Disabled comments are expected. Quota errors and unavailable APIs
       // must not be reported as a successful search with no results.
@@ -87,11 +91,17 @@ export class YouTubeAPI {
       }
       throw new Error('YouTube request failed');
     }
-    const data = await response.json<{ items?: T[] }>();
+    const data = await response.json<{ items?: T[]; error?: unknown }>();
+    if (!data || typeof data !== 'object' || Array.isArray(data) || data.error ||
+        (data.items !== undefined && !Array.isArray(data.items))) throw new Error('Invalid YouTube response');
     return data.items ?? [];
   }
 
   private video(id: string, snippet: Snippet, stats?: VideoResource): YouTubeVideo {
+    if (!validId(id) || typeof snippet?.title !== 'string' || typeof snippet.channelTitle !== 'string' ||
+        typeof snippet.publishedAt !== 'string' || (snippet.description !== undefined && typeof snippet.description !== 'string')) {
+      throw new Error('Invalid YouTube video');
+    }
     const images = snippet.thumbnails;
     const fallback = images?.default?.url ?? images?.medium?.url ?? images?.high?.url ?? '';
     return {
@@ -106,13 +116,26 @@ export class YouTubeAPI {
       },
       publishedAt: snippet.publishedAt,
       channelTitle: snippet.channelTitle,
-      viewCount: stats?.statistics?.viewCount,
-      duration: this.parseDuration(stats?.contentDetails?.duration ?? ''),
+      ...this.metrics(stats),
       captions: [],
     };
   }
 
+  private metrics(stats?: VideoResource) {
+    const views = stats?.statistics?.viewCount;
+    const duration = stats?.contentDetails?.duration;
+    return {
+      viewCount: validViews(views) ? views : undefined,
+      duration: typeof duration === 'string' ? this.parseDuration(duration) : '',
+    };
+  }
+
   async searchVideos(query: string, maxResults = 20): Promise<YouTubeVideo[]> {
+    const videos = await this.searchSnippets(query, maxResults);
+    return this.withStatistics(videos).catch(() => videos);
+  }
+
+  async searchSnippets(query: string, maxResults: number): Promise<YouTubeVideo[]> {
     const items = await this.list<{ id: { videoId: string }, snippet: Snippet }>('search', {
       part: 'snippet',
       q: requiredText(query, 'query'),
@@ -120,15 +143,18 @@ export class YouTubeAPI {
       order: 'viewCount',
       maxResults: String(resultCount(maxResults)),
     });
-    if (!items.length) return [];
+    if (items.length > maxResults) throw new Error('Invalid YouTube result count');
+    return items.map(({ id, snippet }) => this.video(id.videoId, snippet));
+  }
 
-    // Keep search results available even if optional statistics are down.
+  async withStatistics(videos: YouTubeVideo[]): Promise<YouTubeVideo[]> {
+    if (!videos.length) return videos;
     const extra = await this.list<VideoResource>('videos', {
       part: 'statistics,contentDetails',
-      id: items.map(item => item.id.videoId).join(','),
-    }).catch(() => []);
+      id: videos.map(video => video.videoId).join(','),
+    }, 4000);
     const stats = new Map(extra.map(item => [item.id, item]));
-    return items.map(({ id, snippet }) => this.video(id.videoId, snippet, stats.get(id.videoId)));
+    return videos.map(video => ({ ...video, ...this.metrics(stats.get(video.videoId)) }));
   }
 
   async getVideosById(videoIds: string[]): Promise<YouTubeVideo[]> {

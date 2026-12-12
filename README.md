@@ -335,10 +335,19 @@ example. The Vitest suite mocks every external request and uses synthetic data.
 It needs no API keys. The Firestore example exports handlers only. Enabling
 persistence requires authentication and per-document access checks.
 
-Search and analysis endpoints share an optional one-hour KV cache. Unavailable
-KV or missing video statistics do not discard results. Invalid arguments
-produce HTTP 400. Provider failures produce HTTP 502 without response bodies
-or stack traces from the provider.
+Search and analysis endpoints share an optional one-hour KV cache. When
+the statistics request fails or exceeds four seconds, the Worker returns the
+search results immediately. A separate cache entry retains those snippets.
+After a one-minute cooldown, the next request can retry only the details
+without repeating the search or extending the original one-hour lifetime.
+A cache miss may require a second KV read. Invalid records and unavailable
+KV fall back to live data. The main YouTube request times out after 15 seconds.
+
+SEO metadata includes `videosWithViewCounts`. Its `avgViewCount` uses only
+valid counts, including genuine zeros. When no counts are available the
+average is `null`. Comparisons and the example Firestore integration also
+use `null` for unavailable counts. Invalid arguments produce HTTP 400.
+Provider failures produce HTTP 502 without provider details or stack traces.
 
 ### Deploy to Cloudflare
 ```bash

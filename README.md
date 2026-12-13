@@ -29,6 +29,9 @@ Search YouTube videos with detailed metadata.
 **Parameters:**
 - `query` (string, required): Search query
 - `maxResults` (number, optional): Integer from 1 to 50. Defaults to 20.
+- `pageToken` (optional) requests one more page with the same query and page size.
+
+Read the next token from `metadata.nextPageToken` over HTTP MCP, `_meta.nextPageToken` over stdio or the `X-YouTube-Next-Page-Token` REST header. URL-encode the token in REST requests. Stop when no token is returned. The server never fetches extra pages automatically.
 
 **Returns:** Video ID, title, description, URL, thumbnails, view count, duration, channel info
 
@@ -37,7 +40,10 @@ Analyze comments sentiment and themes for a video.
 
 **Parameters:**
 - `videoId` (string, required): YouTube video ID
-- `maxComments` (number, optional): Maximum comments to analyze (default: 100)
+- `maxComments` (number, optional): Page size from 1 to 100 (default 100)
+- `pageToken` (optional) continues from `metadata.nextPageToken` on HTTP MCP.
+
+`metadata.totalComments` counts top-level comments on this page. `commentsAnalyzed` counts those sent for analysis (first 50, up to 200 characters each, without author fields). Choose a page size of 50 or less to analyze every returned comment. Missing likes and reply counts are `null`, distinct from zero.
 
 **Returns:** Sentiment analysis, recurring themes, viewer feedback insights
 
@@ -316,7 +322,8 @@ const compareResponse = await fetch('https://youtube-mcp-server.anis-ayari-perso
 
 ## 🚀 Performance Features
 
-- **Caching**: Results are cached for 1 hour using Cloudflare KV
+- Cloudflare KV stores each search page for up to one hour. After 60 seconds, a new read can retry missing view counts without repeating the search or extending expiry. Counts still absent after a successful retry stay unknown until expiry.
+- Each KV operation waits up to 500 ms. A timed-out KV write may still finish. Requests including body reads allow 15 seconds for YouTube and Firestore, 4 seconds for supplementary video statistics and 60 seconds for OpenAI. A timeout does not retry a completion or script creation. A script may already have been saved.
 - **Concurrent Processing**: Multiple tools can be called in parallel
 - **Optimized Responses**: Large responses are efficiently structured
 

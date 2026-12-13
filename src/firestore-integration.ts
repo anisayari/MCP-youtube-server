@@ -1,4 +1,5 @@
 import { callOpenAI } from './openai.js';
+import { withinDeadline } from './network.js';
 import { requiredText } from './validation.js';
 import { YouTubeAPI } from './youtube.js';
 
@@ -61,6 +62,8 @@ interface ScriptSection {
   engagementHook?: string;
 }
 
+class MissingScript extends Error {}
+
 // Classe pour gérer Firestore
 class FirestoreClient {
   private baseUrl: string;
@@ -70,37 +73,30 @@ class FirestoreClient {
   }
   
   async saveScript(data: ScriptData): Promise<string> {
-    const response = await fetch(`${this.baseUrl}/scripts?key=${this.apiKey}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        fields: this.convertToFirestoreFormat(data)
-      })
+    return withinDeadline(15_000, async signal => {
+      const response = await fetch(`${this.baseUrl}/scripts?key=${this.apiKey}`, {
+        method: 'POST', signal, redirect: 'error',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields: this.convertToFirestoreFormat(data) }),
+      });
+      if (!response.ok) throw new Error('Firestore unavailable');
+      const result = await response.json<{ name?: string }>();
+      const scriptId = result.name?.split('/').pop();
+      if (!scriptId) throw new Error('Missing document ID');
+      return scriptId;
     });
-    
-    if (!response.ok) {
-      throw new Error(`Firestore error: ${response.statusText}`);
-    }
-    
-    const result = await response.json<{ name?: string }>();
-    // Extraire l'ID du document
-    const scriptId = result.name?.split('/').pop();
-    if (!scriptId) throw new Error('Missing document ID');
-    
-    return scriptId;
   }
   
   async getScript(scriptId: string): Promise<ScriptData> {
-    const response = await fetch(
-      `${this.baseUrl}/scripts/${scriptId}?key=${this.apiKey}`
-    );
-    
-    if (!response.ok) {
-      throw new Error('Script not found');
-    }
-    
-    const doc = await response.json<{ fields: Record<string, unknown> }>();
-    return this.convertFromFirestoreFormat(doc.fields);
+    return withinDeadline(15_000, async signal => {
+      const response = await fetch(
+        `${this.baseUrl}/scripts/${scriptId}?key=${this.apiKey}`, { signal, redirect: 'error' },
+      );
+      if (response.status === 403 || response.status === 404) throw new MissingScript();
+      if (!response.ok) throw new Error('Firestore unavailable');
+      const doc = await response.json<{ fields: Record<string, unknown> }>();
+      return this.convertFromFirestoreFormat(doc.fields);
+    });
   }
   
   private convertToFirestoreFormat(data: any): any {
@@ -269,9 +265,10 @@ export async function handleGetScript(request: Request, env: Env): Promise<Respo
       }
     });
   } catch (error) {
-    return new Response(JSON.stringify({ error: 'Script not found' }), {
-      status: 404,
-      headers: { 'Content-Type': 'application/json' }
+    const missing = error instanceof MissingScript;
+    return new Response(JSON.stringify({ error: missing ? 'Script not found' : 'Upstream service unavailable' }), {
+      status: missing ? 404 : 502,
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' }
     });
   }
 }

@@ -1,3 +1,4 @@
+import { YouTubeAPI } from '../src/youtube';
 import { webcrypto } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import worker from '../src/index';
@@ -64,7 +65,7 @@ it('shares bounded KV keys across REST and MCP and tolerates missing thumbnails'
   const mcp = await (await tool('search_youtube_videos', { query: ' ' + query }, bindings)).json();
   expect(JSON.parse(mcp.content[0].text)).toEqual(result);
   expect(remote).toHaveBeenCalledTimes(2);
-  expect([...cache.keys()][0]).toMatch(/^youtube:v2:[0-9a-f]{64}:20$/);
+  expect([...cache.keys()][0]).toMatch(/^youtube:v2:[0-9a-f]{64}:20:partial$/);
 });
 
 it('continues when cache and optional statistics are down', async () => {
@@ -243,7 +244,7 @@ it('limits slow optional details and reports a null average when all counts are 
     remote.mockResolvedValueOnce(completion('Analysis'));
     const response = await tool('extract_youtube_seo', { query: 'example' });
     expect((await response.json()).metadata).toEqual({ videosAnalyzed: 1, videosWithViewCounts: 0, avgViewCount: null });
-    expect(timeout.mock.calls.map(([ms]) => ms)).toEqual([15000, 4000]);
+    expect(timeout.mock.calls.map(([ms]) => ms)).toEqual([15000, 4000, 60000]);
   } finally {
     timeout.mockRestore();
   }
@@ -264,3 +265,211 @@ it('does not store a fictitious zero for an unavailable source statistic', async
   const response = await handleGetScript(new Request('https://worker.example/scripts/example'), bindings);
   expect((await response.json()).youtubeSources[0].views).toBeNull();
 });
+
+it('keeps continuation pages separate in KV and exposes tokens without fetching extra pages', async () => {
+  const { bindings, values } = fixtureCache();
+  const token = 'CAUB-test_1=';
+  remote.mockResolvedValueOnce(Response.json({ items: [{ id: { videoId: A }, snippet }], nextPageToken: token }));
+  remote.mockResolvedValueOnce(Response.json({ items: [{ id: A, statistics: { viewCount: '8' } }] }));
+  remote.mockResolvedValueOnce(Response.json({ items: [{ id: { videoId: B }, snippet }] }));
+  remote.mockResolvedValueOnce(Response.json({ items: [{ id: B, statistics: { viewCount: '0' } }] }));
+  const first = () => worker.fetch(new Request('https://worker.example/youtube/search?query=test'), bindings);
+  const a = await first();
+  expect(remote).toHaveBeenCalledTimes(2);
+  expect([...values.keys()][0]).toMatch(/^youtube:v2:[0-9a-f]{64}:20$/);
+  expect(a.headers.get('x-youtube-next-page-token')).toBe(token);
+  const page = await (await tool('search_youtube_videos', { query: 'test', pageToken: token }, bindings)).json();
+  expect(JSON.parse(page.content[0].text)[0].videoId).toBe(B);
+  expect(new URL(remote.mock.calls[2][0]).searchParams.get('pageToken')).toBe(token);
+  const again = await (await tool('search_youtube_videos', { query: 'test' }, bindings)).json();
+  expect(again.metadata.nextPageToken).toBe(token);
+  expect(JSON.parse(again.content[0].text)[0].videoId).toBe(A);
+  expect((await first()).headers.get('x-youtube-next-page-token')).toBe(token);
+  expect(remote).toHaveBeenCalledTimes(4);
+  expect([...values.keys()].some(key => key.includes(token))).toBe(false);
+});
+
+it('retains a continuation token on an empty page without requesting analysis', async () => {
+  remote.mockResolvedValueOnce(Response.json({ items: [], nextPageToken: 'CAUB' }));
+  const result = await (await tool('analyze_video_comments', { videoId: A })).json();
+  expect(result.metadata).toEqual({ nextPageToken: 'CAUB', commentsAnalyzed: 0, totalComments: 0, topComments: [] });
+  expect(remote).toHaveBeenCalledTimes(1);
+});
+
+it('does not request permanently unavailable counters on every page read', async () => {
+  const { bindings } = fixtureCache();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+  try {
+    remote.mockResolvedValueOnce(Response.json({ items: [{ id: { videoId: A }, snippet }] }));
+    remote.mockResolvedValueOnce(Response.json({ items: [] }));
+    remote.mockResolvedValueOnce(Response.json({ items: [{ id: A }] }));
+    for (let i = 0; i < 6; i++) {
+      clock.mockReturnValue(1_000_000 + i * 65_000);
+      const response = await tool('search_youtube_videos', { query: 'example' }, bindings);
+      expect(JSON.parse((await response.json()).content[0].text)[0].viewCount).toBeUndefined();
+    }
+    expect(remote).toHaveBeenCalledTimes(3);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it.each(['', ' bad', 42, 'x'.repeat(2049)])('rejects invalid continuation tokens before any call (%#)', async token => {
+  expect((await tool('search_youtube_videos', { query: 'q', pageToken: token })).status).toBe(400);
+  expect((await tool('analyze_video_comments', { videoId: A, pageToken: token })).status).toBe(400);
+  expect(remote).not.toHaveBeenCalled();
+});
+
+it('reports the comment sample actually sent, with unknown counters separate from zero', async () => {
+  const items = Array.from({ length: 75 }, (_, i) => ({
+    snippet: {
+      totalReplyCount: i === 1 ? 0 : undefined,
+      topLevelComment: { snippet: {
+        textDisplay: 'Review ' + i, authorDisplayName: 'Example ' + i,
+        publishedAt: snippet.publishedAt, likeCount: i === 1 ? 0 : i === 2 ? -2 : undefined,
+      } },
+    },
+  }));
+  remote.mockResolvedValueOnce(Response.json({ items, nextPageToken: 'CAUB' }));
+  remote.mockResolvedValueOnce(completion('Analysis'));
+  const result = await (await tool('analyze_video_comments', { videoId: A, pageToken: 'CAUA' })).json();
+  expect(new URL(remote.mock.calls[0][0]).searchParams.get('pageToken')).toBe('CAUA');
+  expect(result.content[0].text).toContain('Analyzed 50');
+  expect(result.metadata).toMatchObject({ totalComments: 75, commentsAnalyzed: 50, nextPageToken: 'CAUB' });
+  expect(result.metadata.topComments[0]).toMatchObject({ likeCount: null, replyCount: null });
+  expect(result.metadata.topComments[1]).toMatchObject({ likeCount: 0, replyCount: 0 });
+  expect(result.metadata.topComments[2].likeCount).toBeNull();
+  const prompt = JSON.parse(remote.mock.calls[1][1].body).messages[0].content;
+  expect(prompt).toContain('Review 49');
+  expect(prompt).not.toContain('Review 50');
+  expect(prompt).toContain('"likes": null');
+  expect(prompt).not.toContain('Example 0');
+});
+
+it('retries only omitted counters once and keeps good values and the original expiry', async () => {
+  const { bindings, cache } = fixtureCache();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+  try {
+    remote.mockResolvedValueOnce(Response.json({ items: [A, B].map(videoId => ({ id: { videoId }, snippet })) }));
+    remote.mockResolvedValueOnce(Response.json({ items: [
+      { id: A, statistics: { viewCount: '0' } },
+      { id: B, contentDetails: { duration: 'PT1M2S' } },
+    ] }));
+    remote.mockResolvedValueOnce(Response.json({ items: [{ id: B, statistics: { viewCount: '43' } }] }));
+    const search = async () => (await worker.fetch(new Request('https://worker.example/youtube/search?query=counts'), bindings)).json();
+    expect((await search())[1].viewCount).toBeUndefined();
+    expect((await search())[1].duration).toBe('1:02');
+    expect(remote).toHaveBeenCalledTimes(2);
+    clock.mockReturnValue(1_061_000);
+    const videos = await search();
+    expect(videos[0].viewCount).toBe('0');
+    expect(videos[1]).toMatchObject({ viewCount: '43', duration: '1:02' });
+    expect(new URL(remote.mock.calls[2][0]).searchParams.get('id')).toBe(B);
+    expect(cache.put.mock.calls.at(-1)?.[2]).toEqual({ expirationTtl: 3539 });
+    expect(remote).toHaveBeenCalledTimes(3);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it.each(['get', 'put'])('still serves live data if KV %s never resolves', async operation => {
+  const { bindings, cache } = fixtureCache();
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+    const controller = new AbortController();
+    if (ms <= 1000) setTimeout(() => controller.abort(), 0);
+    return controller.signal;
+  });
+  try {
+    const stalled = () => new Promise<never>(() => {});
+    if (operation === 'get') cache.get.mockImplementation(stalled);
+    else cache.put.mockImplementation(stalled);
+    remote.mockResolvedValueOnce(Response.json({ items: [{ id: { videoId: A }, snippet }] }));
+    remote.mockResolvedValueOnce(Response.json({ items: [{ id: A, statistics: { viewCount: '42' } }] }));
+    const response = await tool('search_youtube_videos', { query: 'example' }, bindings);
+    expect(JSON.parse((await response.json()).content[0].text)[0].viewCount).toBe('42');
+    expect(remote).toHaveBeenCalledTimes(2);
+    if (operation === 'get') {
+      expect(cache.get).toHaveBeenCalledTimes(1);
+      expect(cache.put).not.toHaveBeenCalled();
+    }
+  } finally {
+    timeout.mockRestore();
+  }
+}, 1500);
+
+it.each(['search', 'details', 'completion'])('bounds the full %s response, including a stalled JSON body', async step => {
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 0);
+    return controller.signal;
+  });
+  try {
+    if (step === 'details') remote.mockResolvedValueOnce(Response.json({ items: [{ id: { videoId: A }, snippet }] }));
+    remote.mockResolvedValueOnce({ ok: true, json: () => new Promise(() => {}) });
+    const result = step === 'completion' ? await tool('openai_completion', { prompt: 'example' })
+      : await tool('search_youtube_videos', { query: 'example' });
+    if (step === 'details') {
+      expect(JSON.parse((await result.json()).content[0].text)[0].videoId).toBe(A);
+    } else {
+      expect(result.status).toBe(502);
+      expect(await result.json()).toEqual({ error: 'Upstream service unavailable' });
+    }
+  } finally {
+    timeout.mockRestore();
+  }
+}, 1500);
+
+it('distinguishes a missing script from an upstream failure or a stalled read', async () => {
+  const bindings = { ...env, FIRESTORE_API_KEY: 'test', FIRESTORE_PROJECT_ID: 'test', CACHE: {} as KVNamespace };
+  const read = () => handleGetScript(new Request('https://worker.example/scripts/example'), bindings);
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 0);
+    return controller.signal;
+  });
+  try {
+    remote.mockResolvedValueOnce(Response.json({}, { status: 404 }));
+    expect((await read()).status).toBe(404);
+    remote.mockResolvedValueOnce(Response.json({ message: 'private-provider-details' }, { status: 503 }));
+    remote.mockResolvedValueOnce({ ok: true, json: () => new Promise(() => {}) });
+    for (let i = 0; i < 2; i++) {
+      const result = await read();
+      expect(result.status).toBe(502);
+      expect(await result.json()).toEqual({ error: 'Upstream service unavailable' });
+    }
+  } finally {
+    timeout.mockRestore();
+  }
+}, 1500);
+
+it('allows explicit statistics refresh even when the previous view count was known', async () => {
+  const api = new YouTubeAPI('test');
+  remote.mockResolvedValueOnce(Response.json({ items: [{ id: { videoId: A }, snippet }] }));
+  remote.mockResolvedValueOnce(Response.json({ items: [{ id: A, statistics: { viewCount: '0' } }] }));
+  remote.mockResolvedValueOnce(Response.json({ items: [{ id: A, statistics: { viewCount: '1' } }] }));
+  const initial = await api.searchVideos('test');
+  expect(initial[0].viewCount).toBe('0');
+  expect((await api.withStatistics(initial))[0].viewCount).toBe('1');
+});
+
+it('stops waiting for an unacknowledged script write without retrying it', async () => {
+  const bindings = { ...env, FIRESTORE_API_KEY: 'test', FIRESTORE_PROJECT_ID: 'test', CACHE: {} as KVNamespace };
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 0);
+    return controller.signal;
+  });
+  try {
+    remote.mockResolvedValueOnce(Response.json({ items: [] }));
+    remote.mockResolvedValueOnce(completion('SEO'));
+    remote.mockResolvedValueOnce(completion('Script'));
+    remote.mockResolvedValueOnce({ ok: true, json: () => new Promise(() => {}) });
+    const request = new Request('https://worker.example/generate', {
+      method: 'POST', body: JSON.stringify({ prompt: 'example', sessionId: 'session' }),
+    });
+    await expect(handleScriptGeneration(request, bindings)).rejects.toThrow('Upstream timeout');
+    expect(remote).toHaveBeenCalledTimes(4);
+  } finally {
+    timeout.mockRestore();
+  }
+}, 1500);

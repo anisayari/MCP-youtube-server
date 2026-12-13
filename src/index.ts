@@ -1,7 +1,7 @@
 import { callOpenAI } from './openai.js';
 import { InvalidInput, requiredText } from './validation.js';
-import { cachedSearch } from './search-cache.js';
-import { YouTubeAPI, resultCount } from './youtube.js';
+import { cachedSearchPage } from './search-cache.js';
+import { YouTubeAPI, pageArgument, resultCount } from './youtube.js';
 
 export interface Env {
   YOUTUBE_API_KEY: string;
@@ -17,11 +17,18 @@ async function bodyOf(request: Request) {
   return data;
 }
 
-async function search(env: Env, rawQuery: string, count = 20) {
+async function searchPage(env: Env, rawQuery: string, count = 20, token?: unknown) {
   const query = requiredText(rawQuery, 'query');
   resultCount(count);
+  const pageToken = pageArgument(token);
   const api = new YouTubeAPI(env.YOUTUBE_API_KEY);
-  return env.CACHE ? cachedSearch(api, env.CACHE, query, count) : api.searchVideos(query, count);
+  return env.CACHE
+    ? cachedSearchPage(api, env.CACHE, query, count, pageToken)
+    : api.searchPage(query, count, pageToken);
+}
+
+async function search(env: Env, query: string, count: number) {
+  return (await searchPage(env, query, count)).videos;
 }
 
 function viewsLabel(count: string | undefined) {
@@ -58,8 +65,15 @@ export default {
       if (url.pathname === '/youtube/search' && request.method === 'GET') {
         const rawCount = url.searchParams.get('maxResults');
         const count = rawCount === null ? 20 : /^\d+$/.test(rawCount) ? Number(rawCount) : NaN;
-        const videos = await search(env, url.searchParams.get('query') ?? '', count);
-        return new Response(JSON.stringify(videos), { headers });
+        const { videos, nextPageToken } = await searchPage(
+          env, url.searchParams.get('query') ?? '', count, url.searchParams.get('pageToken') ?? undefined,
+        );
+        const pageHeaders = new Headers(headers);
+        if (nextPageToken) {
+          pageHeaders.set('X-YouTube-Next-Page-Token', nextPageToken);
+          pageHeaders.set('Access-Control-Expose-Headers', 'X-YouTube-Next-Page-Token');
+        }
+        return new Response(JSON.stringify(videos), { headers: pageHeaders });
       }
 
       if (url.pathname === '/openai/completion' && request.method === 'POST') {
@@ -182,6 +196,7 @@ export default {
                   type: 'object',
                   properties: {
                     query: { type: 'string', description: 'Search query for YouTube videos' },
+                    pageToken: { type: 'string', description: 'Continuation token from the previous page' },
                     maxResults: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum number of results', default: 20 },
                   },
                   required: ['query'],
@@ -290,7 +305,8 @@ export default {
                   type: 'object',
                   properties: {
                     videoId: { type: 'string', description: 'YouTube video ID' },
-                    maxComments: { type: 'number', description: 'Maximum comments to analyze', default: 100 },
+                    pageToken: { type: 'string', description: 'Continuation token from the previous comment page' },
+                    maxComments: { type: 'integer', minimum: 1, maximum: 100, description: 'Page size. The first 50 comments are analyzed.', default: 100 },
                   },
                   required: ['videoId'],
                 },
@@ -347,8 +363,9 @@ export default {
           }
 
           if (name === 'search_youtube_videos') {
-            const videos = await search(env, args.query, args.maxResults);
+            const { videos, nextPageToken } = await searchPage(env, args.query, args.maxResults, args.pageToken);
             return new Response(JSON.stringify({
+              ...(nextPageToken && { metadata: { nextPageToken } }),
               content: [{ type: 'text', text: JSON.stringify(videos, null, 2) }],
             }), { headers });
           }
@@ -460,10 +477,13 @@ Format your response with clear sections and include specific details about how 
 
           if (name === 'analyze_video_comments') {
             const youtubeAPI = new YouTubeAPI(env.YOUTUBE_API_KEY);
-            const comments = await youtubeAPI.fetchVideoComments(args.videoId, args.maxComments ?? 100);
+            const { comments, nextPageToken } = await youtubeAPI.commentPage(
+              args.videoId, args.maxComments ?? 100, args.pageToken,
+            );
             
             if (comments.length === 0) {
               return new Response(JSON.stringify({
+                metadata: { totalComments: 0, commentsAnalyzed: 0, topComments: [], nextPageToken },
                 content: [{ type: 'text', text: 'No comments found for this video or comments are disabled.' }],
               }), { headers });
             }
@@ -471,7 +491,7 @@ Format your response with clear sections and include specific details about how 
             const commentSummary = comments.slice(0, 50).map(c => ({
               text: c.text.substring(0, 200),
               likes: c.likeCount,
-              author: c.author
+              replies: c.replyCount,
             }));
             
             const prompt = `Analyze these YouTube comments to identify sentiment, themes, and viewer feedback.
@@ -495,11 +515,13 @@ Format your response with clear sections and actionable insights.`;
               content: [
                 {
                   type: 'text',
-                  text: `# Comment Analysis for Video: ${args.videoId}\n\n## Analyzed ${comments.length} comments\n\n${analysis}`
+                  text: `# Comment Analysis for Video: ${args.videoId}\n\n## Analyzed ${commentSummary.length} comments\n\n${analysis}`
                 }
               ],
               metadata: {
                 totalComments: comments.length,
+                commentsAnalyzed: commentSummary.length,
+                nextPageToken,
                 topComments: comments.slice(0, 5)
               }
             }), { headers });

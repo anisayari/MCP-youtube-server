@@ -10,6 +10,7 @@ import { YouTubeAPI } from './youtube.js';
 
 const SearchVideosArgsSchema = z.object({
   query: z.string().describe('Search query for YouTube videos'),
+  pageToken: z.string().optional(),
   maxResults: z.number().int().min(1).max(50).optional().default(20).describe('Maximum number of results to return'),
 });
 
@@ -56,6 +57,7 @@ export class YouTubeMCPServer {
                 type: 'string',
                 description: 'Search query for YouTube videos',
               },
+              pageToken: { type: 'string', description: 'Continuation token from the previous page' },
               maxResults: {
                 type: 'integer',
                 minimum: 1,
@@ -100,12 +102,14 @@ export class YouTubeMCPServer {
       switch (name) {
         case 'search_youtube_videos': {
           const validatedArgs = SearchVideosArgsSchema.parse(args);
-          const videos = await this.youtubeAPI.searchVideos(
+          const { videos, nextPageToken } = await this.youtubeAPI.searchPage(
             validatedArgs.query,
-            validatedArgs.maxResults
+            validatedArgs.maxResults,
+            validatedArgs.pageToken,
           );
-          
+
           return {
+            ...(nextPageToken && { _meta: { nextPageToken } }),
             content: [
               {
                 type: 'text',

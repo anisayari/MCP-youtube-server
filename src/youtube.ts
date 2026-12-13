@@ -1,3 +1,4 @@
+import { withinDeadline } from './network.js';
 import { InvalidInput, requiredText } from './validation.js';
 
 export interface YouTubeVideo {
@@ -26,8 +27,8 @@ export interface YouTubeComment {
   text: string;
   author: string;
   publishedAt: string;
-  likeCount: number;
-  replyCount?: number;
+  likeCount: number | null;
+  replyCount: number | null;
 }
 
 type Snippet = {
@@ -74,27 +75,49 @@ export function validViews(value: unknown): value is string {
   return typeof value === 'string' && /^\d+$/.test(value) && Number.isSafeInteger(Number(value));
 }
 
+export interface SearchPage {
+  videos: YouTubeVideo[];
+  nextPageToken?: string;
+}
+
+export function validPageToken(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-zA-Z0-9._~+/=-]{1,2048}$/.test(value);
+}
+
+export function pageArgument(value: unknown): string | undefined {
+  if (value === undefined || validPageToken(value)) return value;
+  throw new InvalidInput('Invalid page token');
+}
+
+function counter(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
 export class YouTubeAPI {
   constructor(private apiKey: string) {}
 
-  private async list<T>(resource: string, params: Record<string, string>, timeout = 15000): Promise<T[]> {
+  private async list<T>(resource: string, params: Record<string, string>, timeout = 15000) {
     if (!this.apiKey) throw new Error('Missing configuration');
     const url = new URL('https://www.googleapis.com/youtube/v3/' + resource);
     url.search = new URLSearchParams({ ...params, key: this.apiKey }).toString();
-    const response = await fetch(url.toString(), { redirect: 'error', signal: AbortSignal.timeout(timeout) });
-    if (!response.ok) {
-      // Disabled comments are expected. Quota errors and unavailable APIs
-      // must not be reported as a successful search with no results.
-      if (resource === 'commentThreads' && response.status === 403) {
-        const error = await response.json<{ error?: { errors?: { reason?: string }[] } }>();
-        if (error.error?.errors?.some(item => item.reason === 'commentsDisabled')) return [];
+    return withinDeadline(timeout, async signal => {
+      const response = await fetch(url.toString(), { redirect: 'error', signal });
+      if (!response.ok) {
+        // Disabled comments are expected. Quota errors and unavailable APIs
+        // must not be reported as a successful search with no results.
+        if (resource === 'commentThreads' && response.status === 403) {
+          const error = await response.json<{ error?: { errors?: { reason?: string }[] } }>();
+          if (error.error?.errors?.some(item => item.reason === 'commentsDisabled')) return { items: [] as T[], nextPageToken: undefined };
+        }
+        throw new Error('YouTube request failed');
       }
-      throw new Error('YouTube request failed');
-    }
-    const data = await response.json<{ items?: T[]; error?: unknown }>();
-    if (!data || typeof data !== 'object' || Array.isArray(data) || data.error ||
-        (data.items !== undefined && !Array.isArray(data.items))) throw new Error('Invalid YouTube response');
-    return data.items ?? [];
+      const data = await response.json<{ items?: T[]; nextPageToken?: unknown; error?: unknown }>();
+      if (!data || typeof data !== 'object' || Array.isArray(data) || data.error ||
+          (data.items !== undefined && !Array.isArray(data.items))) throw new Error('Invalid YouTube response');
+      const nextPageToken = validPageToken(data.nextPageToken) && data.nextPageToken !== params.pageToken
+        ? data.nextPageToken : undefined;
+      return { items: data.items ?? [], nextPageToken };
+    });
   }
 
   private video(id: string, snippet: Snippet, stats?: VideoResource): YouTubeVideo {
@@ -131,30 +154,46 @@ export class YouTubeAPI {
   }
 
   async searchVideos(query: string, maxResults = 20): Promise<YouTubeVideo[]> {
-    const videos = await this.searchSnippets(query, maxResults);
-    return this.withStatistics(videos).catch(() => videos);
+    return (await this.searchPage(query, maxResults)).videos;
+  }
+
+  async searchPage(query: string, count: number, pageToken?: string): Promise<SearchPage> {
+    const page = await this.snippetPage(query, count, pageToken);
+    const videos = await this.withStatistics(page.videos).catch(() => page.videos);
+    return { ...page, videos };
   }
 
   async searchSnippets(query: string, maxResults: number): Promise<YouTubeVideo[]> {
-    const items = await this.list<{ id: { videoId: string }, snippet: Snippet }>('search', {
+    return (await this.snippetPage(query, maxResults)).videos;
+  }
+
+  async snippetPage(query: string, maxResults: number, token?: string): Promise<SearchPage> {
+    const pageToken = pageArgument(token);
+    const { items, nextPageToken } = await this.list<{ id: { videoId: string }, snippet: Snippet }>('search', {
       part: 'snippet',
       q: requiredText(query, 'query'),
       type: 'video',
       order: 'viewCount',
       maxResults: String(resultCount(maxResults)),
+      ...(pageToken && { pageToken }),
     });
     if (items.length > maxResults) throw new Error('Invalid YouTube result count');
-    return items.map(({ id, snippet }) => this.video(id.videoId, snippet));
+    return { videos: items.map(({ id, snippet }) => this.video(id.videoId, snippet)), nextPageToken };
   }
 
-  async withStatistics(videos: YouTubeVideo[]): Promise<YouTubeVideo[]> {
-    if (!videos.length) return videos;
-    const extra = await this.list<VideoResource>('videos', {
+  async withStatistics(videos: YouTubeVideo[], missingOnly = false): Promise<YouTubeVideo[]> {
+    const requested = missingOnly ? videos.filter(video => video.viewCount === undefined) : videos;
+    if (!requested.length) return videos;
+    const { items: extra } = await this.list<VideoResource>('videos', {
       part: 'statistics,contentDetails',
-      id: videos.map(video => video.videoId).join(','),
+      id: requested.map(video => video.videoId).join(','),
     }, 4000);
     const stats = new Map(extra.map(item => [item.id, item]));
-    return videos.map(video => ({ ...video, ...this.metrics(stats.get(video.videoId)) }));
+    return videos.map(video => {
+      if (missingOnly && video.viewCount !== undefined) return video;
+      const metrics = this.metrics(stats.get(video.videoId));
+      return { ...video, viewCount: metrics.viewCount, duration: metrics.duration || video.duration };
+    });
   }
 
   async getVideosById(videoIds: string[]): Promise<YouTubeVideo[]> {
@@ -162,7 +201,7 @@ export class YouTubeAPI {
       throw new InvalidInput('Provide 1 to 50 YouTube video IDs');
     }
     const ids = [...new Set(videoIds)];
-    const items = await this.list<VideoResource>('videos', {
+    const { items } = await this.list<VideoResource>('videos', {
       part: 'snippet,statistics,contentDetails',
       id: ids.join(','),
     });
@@ -183,20 +222,29 @@ export class YouTubeAPI {
   }
 
   async fetchVideoComments(videoId: string, maxResults = 100): Promise<YouTubeComment[]> {
+    return (await this.commentPage(videoId, maxResults)).comments;
+  }
+
+  async commentPage(videoId: string, maxResults: number, token?: string) {
+    const pageToken = pageArgument(token);
     if (!validId(videoId)) throw new InvalidInput('A YouTube video ID is required');
-    const items = await this.list<CommentThread>('commentThreads', {
+    const { items, nextPageToken } = await this.list<CommentThread>('commentThreads', {
       part: 'snippet', videoId, maxResults: String(resultCount(maxResults, 100)),
-      order: 'relevance', textFormat: 'plainText',
+      order: 'relevance', textFormat: 'plainText', ...(pageToken && { pageToken }),
     });
-    return items.map(({ snippet: thread }) => {
+    if (items.length > maxResults) throw new Error('Invalid YouTube result count');
+    const comments = items.map(({ snippet: thread }) => {
       const comment = thread.topLevelComment.snippet;
+      if (typeof comment.textDisplay !== 'string' || typeof comment.authorDisplayName !== 'string' ||
+          typeof comment.publishedAt !== 'string') throw new Error('Invalid YouTube comment');
       return {
         text: comment.textDisplay,
         author: comment.authorDisplayName,
         publishedAt: comment.publishedAt,
-        likeCount: comment.likeCount ?? 0,
-        replyCount: thread.totalReplyCount ?? 0,
+        likeCount: counter(comment.likeCount),
+        replyCount: counter(thread.totalReplyCount),
       };
     });
+    return { comments, nextPageToken };
   }
 }
